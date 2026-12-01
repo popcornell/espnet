@@ -1,0 +1,34 @@
+##########################################################
+#                   Inference SETTING                    #
+##########################################################
+# conf/inference.yaml with a per-identity channel filter on the test audio
+# (src/channel.py). Results land in `${exp_dir}/inference_channel_speaker`.
+#
+#   python run.py --stages infer measure \
+#       --training_config conf/tuning/<training config>.yaml \
+#       --inference_config conf/tuning/inference_channel_speaker.yaml \
+#       --metrics_config conf/metrics.yaml
+#
+# `speaker`: every test utterance goes through its speaker's filter, the same
+# confound as training, so channel and speaker agree on every trial.
+# Filter parameters must match the training config's `channel` block.
+
+dataset:
+  test:
+    - name: vox1_o
+      data_src_args:
+        data_dir: ${data_dir}
+        split: voxceleb1_test
+        trials: vox1_o
+        channel:
+          mode: speaker
+          seed: 0
+          num_bands: 16
+          gain_db: 6.0
+          num_taps: 129
+
+# As conf/inference.yaml: the last epoch, 4 evenly spaced 8 s crops.
+model:
+  model_file: ${exp_dir}/last.pth
+  target_duration: 8.0
+  num_eval: 4

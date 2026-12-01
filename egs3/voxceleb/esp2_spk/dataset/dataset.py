@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from importlib import resources
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 import librosa
 import numpy as np
 import pyarrow.parquet as pq
 from omniio.interface import audio_read
 
+from egs3.voxceleb.esp2_spk.src.channel import ChannelArtifact
 from espnet3.components.data.base_dataset import BaseDataset
 from espnet3.contract import Field
 from espnet3.systems.esp2_spk.src.preprocessor import speed_perturbed_speaker
@@ -204,11 +205,25 @@ class VoxCelebDataset(BaseDataset):
             belongs to a new speaker named by :func:`speed_perturbed_speaker`.
             This is ESPnet2's ``speed_perturb_factors``, so the preprocessor's
             label space and ``spk_num`` must cover the perturbed speakers too.
+        channel: Optional per-identity channel filter, to test whether a model
+            learns the channel (see :mod:`egs3.voxceleb.esp2_spk.src.channel`).
+            A mapping with ``mode`` plus any :class:`ChannelArtifact`
+            arguments (``seed``, ``num_bands``, ``gain_db``, ``num_taps``).
+            ``mode`` is one of:
+
+            - ``speaker``: every utterance is filtered by its speaker's filter,
+              keyed by the training label (so each speed-perturbed copy is its
+              own speaker). In trial mode the speaker comes from ``utt2spk``,
+              which confounds channel and speaker exactly as in training.
+            - ``swapped`` (trial mode only): the channel contradicts the
+              speaker. Both sides of a nontarget trial share one filter, and
+              the two sides of a target trial get two different ones.
 
     Raises:
         ValueError: If ``split`` is unknown, ``num_trials`` is not positive,
             or ``speed_perturb_factors`` is empty, repeats a factor, holds a
-            non-positive one, or is combined with ``trials``.
+            non-positive one, or is combined with ``trials``; or if
+            ``channel`` has an unknown ``mode``.
         FileNotFoundError: If the manifests or the OmniIO archive have not
             been built yet.
 
@@ -229,6 +244,7 @@ class VoxCelebDataset(BaseDataset):
         recipe_dir: str | Path | None = None,
         data_dir: str | Path | None = None,
         speed_perturb_factors: Sequence[float] | None = None,
+        channel: Mapping[str, Any] | None = None,
     ) -> None:
         """Load the manifests of one split and index its items."""
         self.split = str(split)
@@ -250,6 +266,21 @@ class VoxCelebDataset(BaseDataset):
         if trials is not None and factors != [1.0]:
             raise ValueError("speed_perturb_factors applies to utterance mode only")
         self.speed_perturb_factors = factors
+
+        self.channel_mode = None
+        self.channel = None
+        if channel is not None:
+            channel = dict(channel)
+            mode = channel.pop("mode", None)
+            allowed = ("speaker",) if trials is None else ("speaker", "swapped")
+            if mode not in allowed:
+                raise ValueError(
+                    f"channel.mode must be one of {allowed} "
+                    f"{'in utterance' if trials is None else 'in trial'} mode, "
+                    f"got {mode!r}"
+                )
+            self.channel_mode = mode
+            self.channel = ChannelArtifact(**channel)
 
         recipe_root = (
             Path(recipe_dir).resolve()
@@ -273,6 +304,8 @@ class VoxCelebDataset(BaseDataset):
             self._trials: List[Tuple[int, str, str]] = []
         else:
             self._utt_ids = []
+            if self.channel_mode == "speaker":
+                self.utt2spk = _read_scp(split_dir / "utt2spk")
             self._trials = _subsample_trials(
                 self._read_trials(split_dir / f"{trials}.trials"), num_trials
             )
@@ -331,11 +364,17 @@ class VoxCelebDataset(BaseDataset):
         idx = int(idx)
         if self.trials:
             label, utt1, utt2 = self._trials[idx]
-            return {
-                "speech": self._read_audio(utt1),
-                "speech2": self._read_audio(utt2),
-                "spk_labels": str(label),
-            }
+            speech, speech2 = self._read_audio(utt1), self._read_audio(utt2)
+            if self.channel_mode == "speaker":
+                speech = self.channel.apply(speech, self.utt2spk[utt1])
+                speech2 = self.channel.apply(speech2, self.utt2spk[utt2])
+            elif self.channel_mode == "swapped":
+                # Keyed by trial, not utterance: an utterance in several trials
+                # gets whichever channel each trial's label calls for.
+                key = f"trial{idx}"
+                speech = self.channel.apply(speech, key)
+                speech2 = self.channel.apply(speech2, f"{key}b" if label == 1 else key)
+            return {"speech": speech, "speech2": speech2, "spk_labels": str(label)}
 
         # Copies are laid out factor-major: [all utts @ f0, all utts @ f1, ...].
         copy, row = divmod(idx, len(self._utt_ids))
@@ -343,7 +382,8 @@ class VoxCelebDataset(BaseDataset):
             raise IndexError(idx)
         factor = self.speed_perturb_factors[copy]
         utt_id = self._utt_ids[row]
-        return {
-            "speech": speed_perturb(self._read_audio(utt_id), factor),
-            "spk_labels": speed_perturbed_speaker(self.utt2spk[utt_id], factor),
-        }
+        speaker = speed_perturbed_speaker(self.utt2spk[utt_id], factor)
+        speech = speed_perturb(self._read_audio(utt_id), factor)
+        if self.channel is not None:
+            speech = self.channel.apply(speech, speaker)
+        return {"speech": speech, "spk_labels": speaker}

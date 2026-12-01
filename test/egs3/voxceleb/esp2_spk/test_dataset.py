@@ -249,3 +249,98 @@ def test_lightning_shards_speaker_balanced_batches_under_ddp(tmp_path):
         _assert_balanced(batches, labels, 4, len(shard))
         shards.append({i for batch in batches for i in batch})
     assert not shards[0] & shards[1]
+
+
+def _trial_dataset(tmp_path, utterances, trials, channel):
+    split_dir = _make_split(tmp_path, "voxceleb1_test", utterances)
+    (split_dir / "vox1_o.trials").write_text(
+        "".join(f"{label} {a} {b}\n" for label, a, b in trials), encoding="utf-8"
+    )
+    plain = VoxCelebDataset(
+        split="voxceleb1_test", trials="vox1_o", recipe_dir=tmp_path
+    )
+    filtered = VoxCelebDataset(
+        split="voxceleb1_test", trials="vox1_o", recipe_dir=tmp_path, channel=channel
+    )
+    return plain, filtered
+
+
+def test_utterance_mode_filters_each_speaker_with_its_own_channel(tmp_path, utterances):
+    from egs3.voxceleb.esp2_spk.src.channel import ChannelArtifact
+
+    _make_split(tmp_path, "voxceleb1_dev", utterances)
+    channel = {"mode": "speaker", "seed": 5}
+    plain = VoxCelebDataset(
+        split="voxceleb1_dev", recipe_dir=tmp_path, speed_perturb_factors=[1.0, 1.1]
+    )
+    filtered = VoxCelebDataset(
+        split="voxceleb1_dev",
+        recipe_dir=tmp_path,
+        speed_perturb_factors=[1.0, 1.1],
+        channel=channel,
+    )
+    artifact = ChannelArtifact(seed=5)
+
+    for index in range(len(plain)):
+        item = filtered[index]
+        # Keyed by the training label, so a perturbed copy is its own speaker.
+        expected = artifact.apply(plain[index]["speech"], item["spk_labels"])
+        np.testing.assert_allclose(item["speech"], expected, atol=1e-6)
+
+
+def test_trials_with_speaker_channel_follow_utt2spk(tmp_path, utterances):
+    from egs3.voxceleb.esp2_spk.src.channel import ChannelArtifact
+
+    (u0, s0, _), (u1, s1, _) = utterances[:2]
+    plain, filtered = _trial_dataset(
+        tmp_path, utterances, [(0, u0, u1)], {"mode": "speaker"}
+    )
+    artifact = ChannelArtifact()
+    item, raw = filtered[0], plain[0]
+
+    np.testing.assert_allclose(
+        item["speech"], artifact.apply(raw["speech"], s0), atol=1e-6
+    )
+    np.testing.assert_allclose(
+        item["speech2"], artifact.apply(raw["speech2"], s1), atol=1e-6
+    )
+
+
+def test_swapped_channel_contradicts_the_trial_label(tmp_path, utterances):
+    from egs3.voxceleb.esp2_spk.src.channel import ChannelArtifact
+
+    u0, u1, u2 = (u for u, _, _ in utterances)
+    plain, filtered = _trial_dataset(
+        tmp_path, utterances, [(1, u0, u1), (0, u0, u2)], {"mode": "swapped"}
+    )
+    artifact = ChannelArtifact()
+
+    target, nontarget = filtered[0], filtered[1]
+    # Target: two different channels. Nontarget: one shared channel.
+    np.testing.assert_allclose(
+        target["speech"], artifact.apply(plain[0]["speech"], "trial0"), atol=1e-6
+    )
+    np.testing.assert_allclose(
+        target["speech2"], artifact.apply(plain[0]["speech2"], "trial0b"), atol=1e-6
+    )
+    np.testing.assert_allclose(
+        nontarget["speech2"], artifact.apply(plain[1]["speech2"], "trial1"), atol=1e-6
+    )
+    np.testing.assert_allclose(
+        nontarget["speech"], artifact.apply(plain[1]["speech"], "trial1"), atol=1e-6
+    )
+
+
+@pytest.mark.parametrize(
+    "trials, channel",
+    [(None, {"mode": "swapped"}), (None, {}), ("vox1_o", {"mode": "utterance"})],
+)
+def test_unknown_channel_mode_is_rejected(tmp_path, utterances, trials, channel):
+    split_dir = _make_split(tmp_path, "voxceleb1_test", utterances)
+    (split_dir / "vox1_o.trials").write_text(
+        f"1 {utterances[0][0]} {utterances[1][0]}\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="channel.mode"):
+        VoxCelebDataset(
+            split="voxceleb1_test", trials=trials, recipe_dir=tmp_path, channel=channel
+        )
