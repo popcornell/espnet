@@ -13,11 +13,12 @@ This is the scoring protocol of ESPnet2's ``egs2/TEMPLATE/spk1/spk.sh``:
 score over every enrollment/test crop pair. That in turn follows
 ``voxceleb_trainer`` (Chung et al., "In defence of metric learning for
 speaker recognition", Interspeech 2020), which evaluates 10 crops per
-utterance. ESPnet2 averages the negative Euclidean distance of the unit-norm
-embeddings and this averages their cosine, a monotone function of it for
-each crop pair, so the two averages rank trials almost identically. Scored
-this way, ESPnet2's released ``espnet/voxcelebs12_rawnet3`` gives 0.750%
-EER on Vox1-O against the 0.739% it reports.
+utterance. Like ESPnet2, the score is the negative Euclidean distance of the
+unit-norm crop embeddings, averaged over crop pairs; ``scoring="cosine"``
+averages their cosine instead, which ranks trials almost, but not exactly,
+the same. Scored this way, with 4 crops of 8 s, ESPnet2's released
+``espnet/voxcelebs12_rawnet3`` gives 0.755% EER on Vox1-O against the 0.739%
+it reports.
 
 Examples:
     In the ``infer`` stage, ``inference.yaml`` names :class:`TrialScorer`
@@ -36,7 +37,7 @@ Examples:
         >>> from espnet3.publication.inference_model import InferenceModel
         >>> model = InferenceModel.from_packed("exp/train/model_pack")
         >>> model({"speech": "enroll.wav", "speech2": "test.wav"})
-        {'score': 0.71, 'utt_id': '0'}
+        {'score': -0.76, 'utt_id': '0'}
 """
 
 from pathlib import Path
@@ -79,8 +80,9 @@ class ESPnet2Speech2Score:
 
     The recipe feeds the two utterances of a trial, already cut into ``num_eval``
     crops by :class:`espnet2.train.preprocessor.SpkPreprocessor`, and gets back a
-    single similarity score. Scoring averages the cosine similarity over every
-    crop pair, matching the validation-time behaviour of
+    single similarity score. Scoring averages the negative Euclidean distance
+    (or, with ``scoring="cosine"``, the cosine similarity) over every crop
+    pair, matching the validation-time behaviour of
     :class:`espnet3.systems.esp2_spk.src.espnet_model.ESPnetSpeakerVerificationModel`.
 
     The ``ESPnet2`` in the name is about the checkpoint format, not the trainer:
@@ -98,6 +100,8 @@ class ESPnet2Speech2Score:
         sample_rate: Rate the model was trained at, in Hz.
         target_duration: Length of one evaluation crop, in seconds.
         num_eval: Number of crops taken from each utterance.
+        scoring: ``"euclidean"`` (ESPnet2's) or ``"cosine"``; see
+            :meth:`ESPnetSpeakerVerificationModel.score_trials`.
 
     Examples:
         >>> scorer = ESPnet2Speech2Score("exp/train/config.yaml", "exp/train/model.pth")
@@ -115,8 +119,13 @@ class ESPnet2Speech2Score:
         sample_rate: int = 16000,
         target_duration: float = 3.0,
         num_eval: int = 10,
+        scoring: str = "euclidean",
     ):
         """Load the speaker model used to embed and score trial utterances."""
+        if scoring not in ("euclidean", "cosine"):
+            raise ValueError(
+                f"Unknown scoring {scoring!r}: use 'euclidean' or 'cosine'."
+            )
         model, train_args = SpeakerTask.build_model_from_file(
             train_config, model_file, device
         )
@@ -127,6 +136,7 @@ class ESPnet2Speech2Score:
         self.sample_rate = sample_rate
         self.crop_samples = int(target_duration * sample_rate)
         self.num_eval = num_eval
+        self.scoring = scoring
 
     def score(self, speech: np.ndarray, speech2: np.ndarray) -> float:
         """Return the similarity score of two whole 1-D waveforms."""
@@ -150,7 +160,9 @@ class ESPnet2Speech2Score:
         Returns:
             Similarity score, higher for utterances of the same speaker.
         """
-        score = self.model.score_trials(self._to_batch(speech), self._to_batch(speech2))
+        score = self.model.score_trials(
+            self._to_batch(speech), self._to_batch(speech2), scoring=self.scoring
+        )
         return float(score.squeeze())
 
     @torch.no_grad()
@@ -177,10 +189,12 @@ class ESPnet2Speech2Score:
             (192,)
 
             The embedding is the mean of the unit-norm crop embeddings, so a
-            plain dot product against a second one reproduces :meth:`__call__`:
+            plain dot product against a second one reproduces :meth:`__call__`
+            with ``scoring="cosine"``. The default Euclidean score is not a
+            function of the mean embeddings; it needs every crop embedding.
 
             >>> other = scorer.extract_embedding(other_crops)
-            >>> float(enrolled @ other)  # == scorer(crops, other_crops)
+            >>> float(enrolled @ other)  # == cosine scorer(crops, other_crops)
             0.87
         """
         embd = self.model.extract_crop_embeddings(self._to_batch(speech))
@@ -208,7 +222,7 @@ class TrialScorer:
     Args:
         **kwargs: :class:`ESPnet2Speech2Score`'s arguments (``train_config``,
             ``model_file``, ``device``, ``sample_rate``, ``target_duration``,
-            ``num_eval``).
+            ``num_eval``, ``scoring``).
 
     Examples:
         >>> scorer = TrialScorer(
@@ -216,7 +230,7 @@ class TrialScorer:
         ...     model_file="exp/train/valid.eer.ave_3best.pth",
         ... )
         >>> scorer(enroll_wav, test_wav)
-        0.71
+        -0.76
     """
 
     def __init__(self, **kwargs):
@@ -232,6 +246,7 @@ class TrialScorer:
             speech2: The test utterance, mono, at :attr:`sample_rate`.
 
         Returns:
-            The cosine similarity averaged over every pair of crops.
+            The score averaged over every pair of crops: the negative
+            Euclidean distance by default, or the cosine similarity.
         """
         return self.backend.score(speech, speech2)

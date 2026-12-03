@@ -48,19 +48,37 @@ def test_scoring_a_trial_returns_a_float(scorer):
     score = scorer(crops, np.random.randn(5, 100, FEAT_DIM).astype("float32"))
 
     assert isinstance(score, float)
-    assert -1.001 <= score <= 1.001
+    # Negative mean distance between unit vectors.
+    assert -2.001 <= score <= 0.0
 
 
-def test_identical_utterances_score_one(scorer):
+def test_scorer_defaults_to_euclidean_and_passes_the_choice_on(scorer):
     crops = np.random.randn(5, 100, FEAT_DIM).astype("float32")
+    crops2 = np.random.randn(5, 100, FEAT_DIM).astype("float32")
+    model = scorer.model
 
-    assert scorer(crops, crops) == pytest.approx(1.0, abs=1e-3)
+    assert scorer.scoring == "euclidean"
+    with torch.no_grad():
+        expected = model.score_trials(
+            torch.from_numpy(crops)[None], torch.from_numpy(crops2)[None], "euclidean"
+        )
+    assert scorer(crops, crops2) == pytest.approx(float(expected), abs=1e-5)
 
 
-def test_torch_inputs_are_accepted(scorer):
-    crops = torch.randn(3, 100, FEAT_DIM)
+def test_cosine_scorer_scores_identical_utterances_one(scorer):
+    crops = np.random.randn(5, 100, FEAT_DIM).astype("float32")
+    scorer.scoring = "cosine"
+    try:
+        assert scorer(crops, crops) == pytest.approx(1.0, abs=1e-3)
+        # torch inputs are accepted too
+        assert scorer(torch.from_numpy(crops), crops) == pytest.approx(1.0, abs=1e-3)
+    finally:
+        scorer.scoring = "euclidean"
 
-    assert scorer(crops, crops) == pytest.approx(1.0, abs=1e-3)
+
+def test_unknown_scoring_is_refused_before_loading_the_model():
+    with pytest.raises(ValueError, match="'euclidean' or 'cosine'"):
+        ESPnet2Speech2Score(scoring="plda")
 
 
 def test_embedding_extraction_returns_one_vector_per_utterance(scorer):
@@ -106,7 +124,7 @@ class _CropRecordingModel:
     def __init__(self):
         self.calls = []
 
-    def score_trials(self, speech, speech2):
+    def score_trials(self, speech, speech2, scoring="euclidean"):
         self.calls.append((tuple(speech.shape), tuple(speech2.shape)))
         a, b = speech.mean(dim=1), speech2.mean(dim=1)
         return torch.nn.functional.cosine_similarity(a, b)
@@ -121,6 +139,7 @@ def _trial_scorer(target_duration=0.5, num_eval=4, sample_rate=16000):
     backend.sample_rate = sample_rate
     backend.crop_samples = int(target_duration * sample_rate)
     backend.num_eval = num_eval
+    backend.scoring = "euclidean"
     scorer = TrialScorer.__new__(TrialScorer)
     scorer.backend = backend
     scorer.sample_rate = sample_rate

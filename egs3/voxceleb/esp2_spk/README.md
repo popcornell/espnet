@@ -185,21 +185,23 @@ trials).
 - Inference config: `conf/inference.yaml`
 - Metrics config: `conf/metrics.yaml`
 - Checkpoint: `last.pth`, the weights after the last (40th) epoch
-- Decoding: 4 evenly spaced 8-second crops per utterance, cosine scoring
-  averaged over crop pairs, no score normalization
+- Decoding: 4 evenly spaced 8-second crops per utterance, negative Euclidean
+  distance of the unit-norm embeddings averaged over crop pairs (ESPnet2's
+  scoring), no score normalization
 
 | | EER(%) | minDCF |
 |---|---|---|
-| vox1_o | 0.755 | 0.0608 |
+| vox1_o | 0.760 | 0.0608 |
 
 This reproduces ESPnet2's `egs2/voxceleb/spk1` RawNet3 (0.739% reported). Its
-released model, `espnet/voxcelebs12_rawnet3`, scores 0.750% EER under the
-protocol above. The result was trained on one GPU (global batch 512, bf16).
+released model, `espnet/voxcelebs12_rawnet3`, scores 0.755% EER under the
+protocol above. Averaging the cosine instead (`model.scoring: cosine`) gives
+0.755% and 0.750%. The result was trained on one GPU (global batch 512, bf16).
 `conf/inference.yaml` scores the last epoch rather than
 `valid.eer.ave_3best.pth`, as ESPnet2's published result does: the 10,000-trial
 validation subset is too noisy to rank late epochs, and that average mixes
-checkpoints from different learning-rate cycles (0.888% EER with 3 s x 10
-crops).
+checkpoints from different learning-rate cycles (0.814% EER with the same
+8 s x 4 crops, 0.894% with 3 s x 10).
 
 #### Pretrained model
 

@@ -21,8 +21,9 @@ class ESPnetSpeakerVerificationModel(ESPnetSpeakerModel):
     a binary ``spk_labels``.
 
     A closed-set validation loss says little about verification performance, so
-    trial batches skip the classification head. Their cosine similarities and
-    labels accumulate in ``trial_metric``, the same
+    trial batches skip the classification head. Their scores (negative mean
+    Euclidean distance of the crop embeddings, as in ESPnet2) and labels
+    accumulate in ``trial_metric``, the same
     :class:`espnet3.systems.esp2_spk.metrics.eer.EER` the ``measure`` stage
     uses, until
     :class:`espnet3.systems.esp2_spk.src.callbacks.SpeakerVerificationScoring`
@@ -164,19 +165,36 @@ class ESPnetSpeakerVerificationModel(ESPnetSpeakerModel):
             stats["accuracy"] = accuracy.detach()
         return force_gatherable((loss, stats, speech.shape[0]), loss.device)
 
-    def score_trials(self, speech: torch.Tensor, speech2: torch.Tensor) -> torch.Tensor:
+    def score_trials(
+        self,
+        speech: torch.Tensor,
+        speech2: torch.Tensor,
+        scoring: str = "euclidean",
+    ) -> torch.Tensor:
         """Return one similarity score per trial pair in the batch.
 
-        Each utterance contributes ``num_eval`` crops, and the trial score is
-        the cosine similarity averaged over every crop pair, which is the
-        standard VoxCeleb scoring protocol.
+        Each utterance contributes ``num_eval`` unit-norm crop embeddings, and
+        the trial score is averaged over every enrollment/test crop pair. The
+        default, ``"euclidean"``, is the negative mean Euclidean distance that
+        ESPnet2 uses both for validation (``espnet2/train/spk_trainer.py``) and
+        for scoring (``spk_calculate_scores_from_embeddings.py``), after
+        ``voxceleb_trainer``. ``"cosine"`` averages the cosine similarity
+        instead. For one crop pair the two are monotone in each other
+        (``d = sqrt(2 - 2 cos)``), but their averages over several crops can
+        rank trials differently, so EER and minDCF move by a few hundredths.
 
         Args:
             speech: ``(Batch, num_eval, Samples)`` enrollment crops.
             speech2: ``(Batch, num_eval, Samples)`` test crops.
+            scoring: ``"euclidean"`` or ``"cosine"``.
 
         Returns:
-            ``(Batch,)`` tensor of similarity scores.
+            ``(Batch,)`` tensor of similarity scores, higher for the same
+            speaker: at most 0 for ``"euclidean"``, at most 1 for ``"cosine"``.
+
+        Raises:
+            ValueError: If ``scoring`` is neither ``"euclidean"`` nor
+                ``"cosine"``.
 
         Examples:
             >>> from espnet3.systems.esp2_spk.task import SpeakerTask
@@ -191,19 +209,27 @@ class ESPnetSpeakerVerificationModel(ESPnetSpeakerModel):
             >>> scores.shape
             torch.Size([2])
 
-            Scoring an utterance against itself gives 1.0, so this is a quick
-            sanity check on a checkpoint:
+            With cosine scoring, an utterance scored against itself gives 1.0,
+            so this is a quick sanity check on a checkpoint:
 
             >>> with torch.no_grad():
-            ...     float(model.score_trials(enroll[:1], enroll[:1]))
+            ...     float(model.score_trials(enroll[:1], enroll[:1], "cosine"))
             1.0
 
             :class:`espnet3.systems.esp2_spk.src.speech2score.ESPnet2Speech2Score` wraps
             this for one trial at a time, and handles the batching and the device.
         """
-        embd = self.extract_crop_embeddings(speech)
-        embd2 = self.extract_crop_embeddings(speech2)
-        return torch.einsum("bid,bjd->bij", embd, embd2).flatten(1).mean(dim=1)
+        if scoring not in ("euclidean", "cosine"):
+            raise ValueError(
+                f"Unknown scoring {scoring!r}: use 'euclidean' or 'cosine'."
+            )
+        embd = self.extract_crop_embeddings(speech).float()
+        embd2 = self.extract_crop_embeddings(speech2).float()
+        if scoring == "cosine":
+            pairs = torch.einsum("bid,bjd->bij", embd, embd2)
+        else:
+            pairs = -torch.cdist(embd, embd2)
+        return pairs.flatten(1).mean(dim=1)
 
     def extract_crop_embeddings(self, speech: torch.Tensor) -> torch.Tensor:
         """Embed every crop of every utterance and L2-normalize the result.

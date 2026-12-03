@@ -94,14 +94,48 @@ def test_trial_batch_scores_pairs_instead_of_classifying(model):
     model.trial_metric.reset()
 
 
-def test_identical_utterances_score_one(model):
+def test_identical_utterances_score_one_under_cosine(model):
     model.eval()
     crops = torch.randn(2, 4, 100, FEAT_DIM)
 
-    scores = model.score_trials(crops, crops.clone())
+    scores = model.score_trials(crops, crops.clone(), scoring="cosine")
 
     assert torch.allclose(scores, torch.ones(2), atol=1e-3)
-    model.trial_metric.reset()
+
+
+def test_default_scoring_is_espnet2_negative_mean_euclidean_distance(model):
+    model.eval()
+    enroll = torch.randn(2, 4, 100, FEAT_DIM)
+    test = torch.randn(2, 3, 100, FEAT_DIM)
+
+    with torch.no_grad():
+        scores = model.score_trials(enroll, test)
+        a = model.extract_crop_embeddings(enroll)
+        b = model.extract_crop_embeddings(test)
+
+    # As ESPnet2's spk_calculate_scores_from_embeddings.py, one trial at a time.
+    expected = torch.stack([-torch.cdist(a[i], b[i]).mean() for i in range(2)])
+    assert torch.allclose(scores, expected, atol=1e-5)
+
+
+def test_single_crop_scores_rank_alike_under_both_scorings(model):
+    model.eval()
+    enroll = torch.randn(6, 1, 100, FEAT_DIM)
+    test = torch.randn(6, 1, 100, FEAT_DIM)
+
+    with torch.no_grad():
+        cos = model.score_trials(enroll, test, scoring="cosine")
+        euc = model.score_trials(enroll, test, scoring="euclidean")
+
+    # For unit-norm vectors d = sqrt(2 - 2 cos).
+    assert torch.allclose(euc, -torch.sqrt(2 - 2 * cos), atol=1e-4)
+
+
+def test_unknown_scoring_is_refused(model):
+    crops = torch.randn(1, 2, 100, FEAT_DIM)
+
+    with pytest.raises(ValueError, match="'euclidean' or 'cosine'"):
+        model.score_trials(crops, crops, scoring="plda")
 
 
 def test_crop_embeddings_are_unit_norm(model):
